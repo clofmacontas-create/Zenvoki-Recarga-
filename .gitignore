@@ -13,3 +13,32 @@ xx,
 *.backup
 
 .env
+pedidos.db
+pedidos.db-wal
+pedidos.db-shm
+
+# Protecao de dados e backups
+.env
+.env.*
+db.json
+*.db
+*.db-*
+*.backup*
+*.bak*
+*.save
+backup-*/
+node_modules/
+
+# Protecao de dados e backups
+.env
+.env.*
+db.json
+*.db
+*.db-*
+*.backup*
+*.bak*
+*.save
+backup-*/
+node_modules/
+
+seguranca/

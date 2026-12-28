@@ -1,0 +1,309 @@
+const { DatabaseSync } = require("node:sqlite");
+const path = require("path");
+
+const db = new DatabaseSync(path.join(__dirname, "pedidos.db"));
+
+db.exec(`
+  PRAGMA journal_mode = WAL;
+  PRAGMA foreign_keys = ON;
+  PRAGMA busy_timeout = 5000;
+
+  CREATE TABLE IF NOT EXISTS usuarios (
+    telegram_id TEXT PRIMARY KEY,
+    nome TEXT,
+    saldo_centavos INTEGER NOT NULL DEFAULT 0
+      CHECK(saldo_centavos >= 0),
+    criado_em TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+  );
+
+  CREATE TABLE IF NOT EXISTS pedidos (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    codigo TEXT NOT NULL UNIQUE,
+    telegram_id TEXT NOT NULL,
+    operadora TEXT NOT NULL,
+    valor_centavos INTEGER NOT NULL CHECK(valor_centavos > 0),
+    numero TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'aguardando_pagamento',
+    pagamento_status TEXT NOT NULL DEFAULT 'pendente',
+    criado_em TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY(telegram_id) REFERENCES usuarios(telegram_id)
+  );
+
+  CREATE TABLE IF NOT EXISTS movimentacoes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    telegram_id TEXT NOT NULL,
+    tipo TEXT NOT NULL,
+    valor_centavos INTEGER NOT NULL CHECK(valor_centavos > 0),
+    pedido_codigo TEXT,
+    descricao TEXT,
+    criado_em TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY(telegram_id) REFERENCES usuarios(telegram_id)
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_pedidos_usuario
+    ON pedidos(telegram_id);
+
+  CREATE INDEX IF NOT EXISTS idx_mov_usuario
+    ON movimentacoes(telegram_id);
+`);
+
+
+db.exec(`
+  CREATE TABLE IF NOT EXISTS cobrancas_pix (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    external_reference TEXT NOT NULL UNIQUE,
+    payment_id TEXT UNIQUE,
+    telegram_id TEXT NOT NULL,
+    valor_centavos INTEGER NOT NULL CHECK(valor_centavos >= 500),
+    status TEXT NOT NULL DEFAULT 'pendente',
+    creditado_em TEXT,
+    criado_em TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY(telegram_id) REFERENCES usuarios(telegram_id)
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_cobrancas_pix_usuario
+    ON cobrancas_pix(telegram_id);
+`);
+
+
+// Migração automática das colunas necessárias ao PIX direto.
+const colunasPix = new Set(
+  db.prepare("PRAGMA table_info(cobrancas_pix)").all().map(c => c.name)
+);
+
+for (const [nome, definicao] of [
+  ["preference_id", "TEXT"],
+  ["init_point", "TEXT"],
+  ["checkout_status", "TEXT NOT NULL DEFAULT 'aguardando'"],
+  ["payer_email", "TEXT"],
+  ["qr_code", "TEXT"],
+  ["qr_code_base64", "TEXT"],
+  ["date_of_expiration", "TEXT"],
+  ["aviso_credito_enviado", "INTEGER NOT NULL DEFAULT 0"]
+]) {
+  if (!colunasPix.has(nome)) {
+    db.exec(`ALTER TABLE cobrancas_pix ADD COLUMN ${nome} ${definicao}`);
+  }
+}
+
+const buscarUsuario = db.prepare(`
+  SELECT telegram_id, nome, saldo_centavos
+  FROM usuarios
+  WHERE telegram_id = ?
+`);
+
+const cadastrarUsuario = db.prepare(`
+  INSERT INTO usuarios (telegram_id, nome)
+  VALUES (?, ?)
+  ON CONFLICT(telegram_id)
+  DO UPDATE SET nome = excluded.nome
+`);
+
+function registrarUsuario(telegramId, nome) {
+  cadastrarUsuario.run(String(telegramId), String(nome || ""));
+  return buscarUsuario.get(String(telegramId));
+}
+
+function consultarSaldo(telegramId) {
+  const usuario = buscarUsuario.get(String(telegramId));
+  return usuario ? usuario.saldo_centavos : 0;
+}
+
+
+function criarCobrancaPix(externalReference, telegramId, valorCentavos) {
+  if (!Number.isInteger(valorCentavos) || valorCentavos < 500) {
+    throw new Error("O valor mínimo é R$ 5,00.");
+  }
+
+  const usuario = buscarUsuario.get(String(telegramId));
+  if (!usuario) throw new Error("Usuário não cadastrado.");
+
+  db.prepare(`
+    INSERT INTO cobrancas_pix
+      (external_reference, telegram_id, valor_centavos)
+    VALUES (?, ?, ?)
+  `).run(String(externalReference), String(telegramId), valorCentavos);
+}
+
+function vincularPagamentoPix(externalReference, paymentId) {
+  const resultado = db.prepare(`
+    UPDATE cobrancas_pix
+    SET payment_id = ?
+    WHERE external_reference = ?
+      AND status = 'pendente'
+      AND (payment_id IS NULL OR payment_id = ?)
+  `).run(
+    String(paymentId),
+    String(externalReference),
+    String(paymentId)
+  );
+
+  return resultado.changes === 1;
+}
+
+// Chamar somente depois de consultar e validar o pagamento aprovado no Mercado Pago.
+function confirmarPagamentoPix(paymentId, externalReference, valorCentavos) {
+  db.exec("BEGIN IMMEDIATE");
+
+  try {
+    const cobranca = db.prepare(`
+      SELECT * FROM cobrancas_pix
+      WHERE payment_id = ? AND external_reference = ?
+    `).get(String(paymentId), String(externalReference));
+
+    if (!cobranca ||
+        cobranca.valor_centavos !== valorCentavos ||
+        cobranca.status !== "pendente" ||
+        cobranca.creditado_em !== null) {
+      db.exec("ROLLBACK");
+      return false;
+    }
+
+    const credito = db.prepare(`
+      UPDATE usuarios
+      SET saldo_centavos = saldo_centavos + ?
+      WHERE telegram_id = ?
+    `).run(valorCentavos, cobranca.telegram_id);
+
+    if (credito.changes !== 1) {
+      throw new Error("Não foi possível creditar o saldo do usuário.");
+    }
+
+    db.prepare(`
+      INSERT INTO movimentacoes
+        (telegram_id, tipo, valor_centavos, descricao)
+      VALUES (?, 'credito_pix', ?, 'Adição de saldo via PIX')
+    `).run(cobranca.telegram_id, valorCentavos);
+
+    const atualizacao = db.prepare(`
+      UPDATE cobrancas_pix
+      SET status = 'aprovado', creditado_em = CURRENT_TIMESTAMP
+      WHERE id = ?
+        AND status = 'pendente'
+        AND creditado_em IS NULL
+    `).run(cobranca.id);
+
+    if (atualizacao.changes !== 1) {
+      throw new Error("Não foi possível confirmar a cobrança.");
+    }
+
+    db.exec("COMMIT");
+    return true;
+  } catch (erro) {
+    db.exec("ROLLBACK");
+    throw erro;
+  }
+}
+
+function salvarDadosPix(
+  externalReference,
+  payerEmail,
+  qrCode,
+  qrCodeBase64,
+  dateOfExpiration
+) {
+  if (
+    !externalReference ||
+    !payerEmail ||
+    !qrCode ||
+    !qrCodeBase64 ||
+    !dateOfExpiration
+  ) {
+    throw new Error("Dados do PIX incompletos.");
+  }
+
+  const resultado = db.prepare(`
+    UPDATE cobrancas_pix
+    SET payer_email = ?,
+        qr_code = ?,
+        qr_code_base64 = ?,
+        date_of_expiration = ?,
+        checkout_status = 'criado'
+    WHERE external_reference = ?
+      AND status = 'pendente'
+      AND (checkout_status IS NULL OR checkout_status = 'aguardando')
+  `).run(
+    String(payerEmail),
+    String(qrCode),
+    String(qrCodeBase64),
+    String(dateOfExpiration),
+    String(externalReference)
+  );
+
+  return resultado.changes === 1;
+}
+
+function listarCobrancasPixPendentes() {
+  return db.prepare(`
+    SELECT id, external_reference, payment_id,
+           telegram_id, valor_centavos, payer_email,
+           qr_code, date_of_expiration, checkout_status
+    FROM cobrancas_pix
+    WHERE status = 'pendente'
+      AND checkout_status IN ('aguardando', 'criado')
+    ORDER BY id ASC
+  `).all();
+}
+
+
+function buscarCobrancaPix(externalReference) {
+  return db.prepare(`
+    SELECT *
+    FROM cobrancas_pix
+    WHERE external_reference = ?
+  `).get(String(externalReference));
+}
+
+function buscarCobrancaPixPendente(telegramId) {
+  return db.prepare(`
+    SELECT *
+    FROM cobrancas_pix
+    WHERE telegram_id = ?
+      AND status = 'pendente'
+      AND checkout_status IN ('aguardando', 'criado')
+    ORDER BY id DESC
+    LIMIT 1
+  `).get(String(telegramId));
+}
+
+function listarAvisosPixPendentes() {
+  return db.prepare(`
+    SELECT id, external_reference, telegram_id, valor_centavos
+    FROM cobrancas_pix
+    WHERE status = 'aprovado'
+      AND aviso_credito_enviado = 0
+    ORDER BY id ASC
+  `).all();
+}
+
+function marcarAvisoPixEnviado(id) {
+  const resultado = db.prepare(`
+    UPDATE cobrancas_pix
+    SET aviso_credito_enviado = 1
+    WHERE id = ?
+      AND status = 'aprovado'
+      AND aviso_credito_enviado = 0
+  `).run(Number(id));
+
+  return resultado.changes === 1;
+}
+
+function fecharBanco() {
+  db.close();
+}
+
+module.exports = {
+  db,
+  registrarUsuario,
+  consultarSaldo,
+  criarCobrancaPix,
+  vincularPagamentoPix,
+  confirmarPagamentoPix,
+  salvarDadosPix,
+  listarCobrancasPixPendentes,
+  listarAvisosPixPendentes,
+  marcarAvisoPixEnviado,
+  buscarCobrancaPix,
+  buscarCobrancaPixPendente,
+  fecharBanco
+};
