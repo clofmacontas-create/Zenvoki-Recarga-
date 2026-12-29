@@ -426,3 +426,238 @@ module.exports = {
   verificarPagamentoPix,
   verificarPagamentosPendentes
 };
+
+// PIX EXCLUSIVO PARA RECARGAS — NÃO CREDITA A CARTEIRA
+const {
+  criarPedidoComPixRecarga,
+  buscarPixRecarga,
+  vincularPagamentoPixRecarga,
+  salvarPixRecarga,
+  listarPixRecargaPendentes,
+  marcarPixRecargaExpirado,
+  confirmarPagamentoPixRecarga,
+  listarAvisosPixRecargaPendentes,
+  marcarAvisoPixRecargaEnviado
+} = require("./database");
+
+async function criarPixRecarga(dados) {
+  const {
+    pedidoCodigo, telegramId, operadora,
+    valorNominalCentavos, numero, valorPagamentoCentavos
+  } = dados;
+
+  if (!Number.isInteger(valorPagamentoCentavos) || valorPagamentoCentavos <= 0) {
+    throw new Error("Preço da recarga inválido.");
+  }
+
+  const externalReference = "TRREC-" + String(pedidoCodigo);
+  const existente = buscarPixRecarga(externalReference);
+
+  if (existente) {
+    if (existente.valor_centavos !== valorPagamentoCentavos) {
+      throw new Error("O valor deste pedido já foi registrado.");
+    }
+
+    if (
+      existente.checkout_status === "expirado" ||
+      (existente.date_of_expiration &&
+        Date.parse(existente.date_of_expiration) <= Date.now())
+    ) {
+      throw new Error("PIX expirado. Inicie um novo pedido para gerar outro código.");
+    }
+
+    if (existente.qr_code && existente.qr_code_base64) {
+      return {
+        externalReference,
+        paymentId: String(existente.payment_id),
+        qrCode: existente.qr_code,
+        qrCodeBase64: existente.qr_code_base64,
+        dateOfExpiration: existente.date_of_expiration,
+        valorCentavos: existente.valor_centavos,
+        pedidoCodigo
+      };
+    }
+  }
+
+  const email = PAYER_EMAIL.trim().toLowerCase();
+
+  criarPedidoComPixRecarga(
+    pedidoCodigo,
+    telegramId,
+    operadora,
+    valorNominalCentavos,
+    numero,
+    externalReference,
+    valorPagamentoCentavos
+  );
+
+  const vencimento = new Date(Date.now() + 30 * 60 * 1000);
+
+  const resultado = await payment.create({
+    body: {
+      transaction_amount: Number((valorPagamentoCentavos / 100).toFixed(2)),
+      description: `Recarga ${operadora} - TOP RECARGAS`,
+      payment_method_id: "pix",
+      external_reference: externalReference,
+      date_of_expiration: vencimento.toISOString(),
+      payer: { email }
+    },
+    requestOptions: {
+      idempotencyKey: externalReference
+    }
+  });
+
+  if (!resultado.id) {
+    throw new Error("Mercado Pago não retornou o ID do pagamento.");
+  }
+
+  const dadosPix = resultado.point_of_interaction?.transaction_data;
+  const qrCode = dadosPix?.qr_code;
+  const qrCodeBase64 = dadosPix?.qr_code_base64;
+
+  if (!qrCode || !qrCodeBase64) {
+    throw new Error("Mercado Pago não retornou o QR Code completo.");
+  }
+
+  const expiracao = resultado.date_of_expiration || vencimento.toISOString();
+
+  const vinculado = vincularPagamentoPixRecarga(
+    externalReference,
+    resultado.id
+  );
+
+  if (!vinculado) {
+    const atual = buscarPixRecarga(externalReference);
+    if (!atual || String(atual.payment_id) !== String(resultado.id)) {
+      throw new Error("Não foi possível vincular o PIX ao pedido.");
+    }
+  }
+
+  const salvo = salvarPixRecarga(
+    externalReference, qrCode, qrCodeBase64, expiracao
+  );
+
+  if (!salvo) {
+    const atual = buscarPixRecarga(externalReference);
+    if (!atual || atual.qr_code !== qrCode) {
+      throw new Error("Não foi possível salvar o QR Code.");
+    }
+  }
+
+  return {
+    externalReference,
+    paymentId: String(resultado.id),
+    qrCode,
+    qrCodeBase64,
+    dateOfExpiration: expiracao,
+    valorCentavos: valorPagamentoCentavos,
+    pedidoCodigo
+  };
+}
+
+async function verificarPagamentoPixRecarga(referencia) {
+  const cobranca = buscarPixRecarga(referencia);
+  if (!cobranca) return { status: "nao_encontrada" };
+  if (cobranca.status === "aprovado") return { status: "ja_aprovado" };
+
+  const busca = await payment.search({
+    options: {
+      external_reference: String(referencia),
+      sort: "date_created",
+      criteria: "desc",
+      limit: 20
+    }
+  });
+
+  let pagamentoCancelado = false;
+
+  for (const resumo of (Array.isArray(busca.results) ? busca.results : [])) {
+    if (!resumo.id) continue;
+
+    const pagamento = await payment.get({ id: String(resumo.id) });
+
+    if (String(pagamento.external_reference) !== String(referencia)) continue;
+
+    if (pagamento.status === "cancelled") {
+      pagamentoCancelado = true;
+      continue;
+    }
+
+    if (pagamento.status !== "approved") continue;
+
+    const valorCentavos = Math.round(Number(pagamento.transaction_amount) * 100);
+
+    const valido =
+      pagamento.live_mode === true &&
+      String(pagamento.collector_id) === COLLECTOR_ID &&
+      pagamento.currency_id === "BRL" &&
+      pagamento.payment_method_id === "pix" &&
+      valorCentavos === cobranca.valor_centavos &&
+      Number(pagamento.transaction_amount_refunded ?? 0) === 0;
+
+    if (!valido) return { status: "pagamento_invalido" };
+
+    const vinculado = vincularPagamentoPixRecarga(referencia, pagamento.id);
+    if (!vinculado) {
+      const atual = buscarPixRecarga(referencia);
+      if (!atual || String(atual.payment_id) !== String(pagamento.id)) {
+        return { status: "falha_vinculo" };
+      }
+    }
+
+    const confirmado = confirmarPagamentoPixRecarga(
+      pagamento.id, referencia, valorCentavos
+    );
+
+    return {
+      status: confirmado ? "aprovado" : "nao_confirmado",
+      pedidoCodigo: cobranca.pedido_codigo
+    };
+  }
+
+  if (pagamentoCancelado) {
+    marcarPixRecargaExpirado(referencia);
+    return { status: "expirado" };
+  }
+
+  return { status: "aguardando" };
+}
+
+let verificacaoRecargaEmAndamento = false;
+
+async function verificarPagamentosRecargaPendentes(enviarAviso) {
+  if (verificacaoRecargaEmAndamento) return;
+  verificacaoRecargaEmAndamento = true;
+
+  try {
+    for (const cobranca of listarPixRecargaPendentes()) {
+      try {
+        const resultado = await verificarPagamentoPixRecarga(
+          cobranca.external_reference
+        );
+        if (resultado.status === "aprovado") {
+          console.log("PIX de recarga confirmado:", resultado.pedidoCodigo);
+        }
+      } catch (erro) {
+        console.error("Erro ao verificar PIX de recarga:", erro.message);
+      }
+    }
+
+    if (typeof enviarAviso === "function") {
+      for (const aviso of listarAvisosPixRecargaPendentes()) {
+        try {
+          await enviarAviso(aviso);
+          marcarAvisoPixRecargaEnviado(aviso.external_reference);
+        } catch (erro) {
+          console.error("Erro ao avisar PIX de recarga:", erro.message);
+        }
+      }
+    }
+  } finally {
+    verificacaoRecargaEmAndamento = false;
+  }
+}
+
+module.exports.criarPixRecarga = criarPixRecarga;
+module.exports.verificarPagamentoPixRecarga = verificarPagamentoPixRecarga;
+module.exports.verificarPagamentosRecargaPendentes = verificarPagamentosRecargaPendentes;

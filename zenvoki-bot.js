@@ -5,7 +5,9 @@ const TelegramBot = require("node-telegram-bot-api");
 const { registrarUsuarioComIndicacao, consultarSaldo, consultarIndicacoes, listarPedidosUsuario } = require("./database");
 const {
   criarPixDireto,
-  verificarPagamentosPendentes
+  verificarPagamentosPendentes,
+  criarPixRecarga,
+  verificarPagamentosRecargaPendentes
 } = require("./pagamentos");
 
 const TOKEN = process.env.TELEGRAM_BOT_TOKEN;
@@ -221,12 +223,85 @@ bot.on("callback_query", async (query) => {
         return bot.sendMessage(chatId, "⚠️ Pedido não encontrado. Comece novamente.");
       }
 
-      pedido.etapa = "confirmado";
+      pedido.etapa = "processando";
 
-      await bot.sendMessage(
-        chatId,
-        "✅ Dados confirmados! A próxima etapa será conectar a geração do PIX."
-      );
+      try {
+        if (!pedido.codigo) {
+          const dadosRecargas = await consultarAPI("/api/recharges");
+          const item = dadosRecargas.recharges?.[pedido.operadora]?.[pedido.valor];
+
+          if (!item || item.ativo !== true) {
+            throw new Error("Esta recarga não está disponível no momento.");
+          }
+
+          const preco = Number(item.preco);
+          if (!Number.isFinite(preco) || preco <= 0) {
+            throw new Error("Preço da recarga inválido no painel.");
+          }
+
+          pedido.valorPagamentoCentavos = Math.round(preco * 100);
+          pedido.codigo = "TR-" + require("crypto").randomUUID();
+        }
+
+        const pix = await criarPixRecarga({
+          pedidoCodigo: pedido.codigo,
+          telegramId: query.from.id,
+          operadora: pedido.operadora,
+          valorNominalCentavos: Math.round(Number(pedido.valor) * 100),
+          numero: pedido.numero,
+          valorPagamentoCentavos: pedido.valorPagamentoCentavos
+        });
+
+        pedido.etapa = "pix_gerado";
+
+        const validade = new Date(pix.dateOfExpiration).toLocaleString(
+          "pt-BR",
+          {
+            timeZone: "America/Fortaleza",
+            day: "2-digit",
+            month: "2-digit",
+            hour: "2-digit",
+            minute: "2-digit"
+          }
+        );
+
+        await bot.sendPhoto(
+          chatId,
+          Buffer.from(pix.qrCodeBase64, "base64"),
+          {
+            caption:
+              "💳 PIX PARA SUA RECARGA\n\n" +
+              `Operadora: ${pedido.operadora}\n` +
+              `Recarga: ${dinheiro(Number(pedido.valor))}\n` +
+              `Número: ${pedido.numero}\n` +
+              `Valor a pagar: ${dinheiro(pix.valorCentavos / 100)}\n` +
+              `Pedido: ${pix.pedidoCodigo}\n` +
+              `Validade: ${validade}\n\n` +
+              "Escaneie o QR Code para pagar."
+          }
+        );
+
+        await bot.sendMessage(
+          chatId,
+          "📋 PIX COPIA E COLA\n\n" + pix.qrCode,
+          {
+            reply_markup: {
+              inline_keyboard: [[{
+                text: "📋 COPIAR PIX",
+                copy_text: { text: pix.qrCode }
+              }]]
+            }
+          }
+        );
+
+      } catch (erro) {
+        pedido.etapa = "confirmacao";
+        console.error("Erro ao gerar PIX da recarga:", erro.message);
+        await bot.sendMessage(
+          chatId,
+          "⚠️ Não foi possível gerar o PIX da recarga. Seus dados continuam salvos. Tente novamente."
+        );
+      }
     }
 
     else if (acao === "corrigir_numero") {
@@ -234,6 +309,13 @@ bot.on("callback_query", async (query) => {
 
       if (!pedido) {
         return bot.sendMessage(chatId, "⚠️ Selecione a recarga novamente.");
+      }
+
+      if (pedido.etapa !== "confirmacao" || pedido.codigo) {
+        return bot.sendMessage(
+          chatId,
+          "⚠️ Este pedido já iniciou o processamento e não pode ter o número alterado."
+        );
       }
 
       pedido.etapa = "numero";
@@ -486,6 +568,18 @@ async function enviarAvisoCreditoPix(aviso) {
   );
 }
 
+async function enviarAvisoPagamentoRecarga(aviso) {
+  await bot.sendMessage(
+    String(aviso.telegram_id),
+    "✅ PIX DA RECARGA CONFIRMADO!\n\n" +
+    `Pedido: ${aviso.pedido_codigo}\n` +
+    `Operadora: ${aviso.operadora}\n` +
+    `Recarga: ${dinheiro(aviso.valor_recarga / 100)}\n` +
+    `Número: ${aviso.numero}\n\n` +
+    "💳 Pagamento aprovado. Sua recarga está aguardando processamento."
+  );
+}
+
 console.log("🤖 TOP RECARGAS Bot iniciado!");
 
 verificarPagamentosPendentes(enviarAvisoCreditoPix).catch((erro) => {
@@ -500,3 +594,16 @@ setInterval(() => {
 
 console.log("💠 Monitor PIX automático ativado (15 segundos).");
 
+
+
+verificarPagamentosRecargaPendentes(enviarAvisoPagamentoRecarga).catch((erro) => {
+  console.error("Erro na verificação inicial de PIX de recarga:", erro.message);
+});
+
+setInterval(() => {
+  verificarPagamentosRecargaPendentes(enviarAvisoPagamentoRecarga).catch((erro) => {
+    console.error("Erro no monitor de PIX de recarga:", erro.message);
+  });
+}, 15000);
+
+console.log("📱 Monitor PIX de recargas ativado (15 segundos).");

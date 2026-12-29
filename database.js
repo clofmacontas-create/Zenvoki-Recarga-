@@ -411,3 +411,212 @@ function listarPedidosUsuario(telegramId) {
 }
 
 module.exports.listarPedidosUsuario = listarPedidosUsuario;
+
+// PIX EXCLUSIVO PARA PEDIDOS DE RECARGA
+db.exec(`
+  CREATE TABLE IF NOT EXISTS cobrancas_pix_recarga (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    external_reference TEXT NOT NULL UNIQUE,
+    pedido_codigo TEXT NOT NULL UNIQUE,
+    payment_id TEXT UNIQUE,
+    valor_centavos INTEGER NOT NULL CHECK(valor_centavos > 0),
+    status TEXT NOT NULL DEFAULT 'pendente',
+    checkout_status TEXT NOT NULL DEFAULT 'aguardando',
+    qr_code TEXT,
+    qr_code_base64 TEXT,
+    date_of_expiration TEXT,
+    aviso_enviado INTEGER NOT NULL DEFAULT 0,
+    criado_em TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY(pedido_codigo) REFERENCES pedidos(codigo)
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_pix_recarga_status
+  ON cobrancas_pix_recarga(status, checkout_status);
+`);
+
+function criarPedidoComPixRecarga(
+  codigo, telegramId, operadora, valorNominalCentavos,
+  numero, externalReference, valorPagamentoCentavos
+) {
+  if (
+    !Number.isInteger(valorNominalCentavos) ||
+    valorNominalCentavos <= 0 ||
+    !Number.isInteger(valorPagamentoCentavos) ||
+    valorPagamentoCentavos <= 0
+  ) {
+    throw new Error("Valores do pedido inválidos.");
+  }
+
+  const existente = db.prepare(`
+    SELECT p.telegram_id, p.operadora, p.valor_centavos, p.numero,
+           c.valor_centavos AS valor_pagamento
+    FROM pedidos p
+    JOIN cobrancas_pix_recarga c ON c.pedido_codigo = p.codigo
+    WHERE p.codigo = ?
+  `).get(String(codigo));
+
+  if (existente) {
+    if (
+      String(existente.telegram_id) !== String(telegramId) ||
+      existente.operadora !== String(operadora) ||
+      existente.valor_centavos !== valorNominalCentavos ||
+      existente.numero !== String(numero) ||
+      existente.valor_pagamento !== valorPagamentoCentavos
+    ) throw new Error("Pedido existente com dados diferentes.");
+    return true;
+  }
+
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    db.prepare(`
+      INSERT INTO pedidos
+        (codigo, telegram_id, operadora, valor_centavos, numero)
+      VALUES (?, ?, ?, ?, ?)
+    `).run(
+      String(codigo), String(telegramId), String(operadora),
+      valorNominalCentavos, String(numero)
+    );
+
+    db.prepare(`
+      INSERT INTO cobrancas_pix_recarga
+        (external_reference, pedido_codigo, valor_centavos)
+      VALUES (?, ?, ?)
+    `).run(
+      String(externalReference), String(codigo), valorPagamentoCentavos
+    );
+
+    db.exec("COMMIT");
+    return true;
+  } catch (erro) {
+    db.exec("ROLLBACK");
+    throw erro;
+  }
+}
+
+function buscarPixRecarga(referencia) {
+  return db.prepare(`
+    SELECT * FROM cobrancas_pix_recarga
+    WHERE external_reference = ?
+  `).get(String(referencia));
+}
+
+function vincularPagamentoPixRecarga(referencia, paymentId) {
+  const r = db.prepare(`
+    UPDATE cobrancas_pix_recarga
+    SET payment_id = ?
+    WHERE external_reference = ?
+      AND status = 'pendente'
+      AND (payment_id IS NULL OR payment_id = ?)
+  `).run(String(paymentId), String(referencia), String(paymentId));
+  return r.changes === 1;
+}
+
+function salvarPixRecarga(referencia, qrCode, qrBase64, expiracao) {
+  const r = db.prepare(`
+    UPDATE cobrancas_pix_recarga
+    SET qr_code = ?, qr_code_base64 = ?,
+        date_of_expiration = ?, checkout_status = 'criado'
+    WHERE external_reference = ?
+      AND status = 'pendente'
+      AND checkout_status = 'aguardando'
+  `).run(
+    String(qrCode), String(qrBase64), String(expiracao),
+    String(referencia)
+  );
+  return r.changes === 1;
+}
+
+function listarPixRecargaPendentes() {
+  return db.prepare(`
+    SELECT * FROM cobrancas_pix_recarga
+    WHERE status = 'pendente'
+      AND checkout_status IN ('aguardando', 'criado')
+    ORDER BY id ASC
+  `).all();
+}
+
+function marcarPixRecargaExpirado(referencia) {
+  const r = db.prepare(`
+    UPDATE cobrancas_pix_recarga
+    SET checkout_status = 'expirado'
+    WHERE external_reference = ?
+      AND status = 'pendente'
+      AND checkout_status IN ('aguardando', 'criado')
+  `).run(String(referencia));
+
+  return r.changes === 1;
+}
+
+function confirmarPagamentoPixRecarga(paymentId, referencia, valorCentavos) {
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const cobranca = db.prepare(`
+      SELECT * FROM cobrancas_pix_recarga
+      WHERE payment_id = ? AND external_reference = ?
+    `).get(String(paymentId), String(referencia));
+
+    if (
+      !cobranca ||
+      cobranca.valor_centavos !== valorCentavos ||
+      cobranca.status !== "pendente"
+    ) {
+      db.exec("ROLLBACK");
+      return false;
+    }
+
+    const pagamento = db.prepare(`
+      UPDATE cobrancas_pix_recarga
+      SET status = 'aprovado'
+      WHERE id = ? AND status = 'pendente'
+    `).run(cobranca.id);
+
+    const pedido = db.prepare(`
+      UPDATE pedidos
+      SET pagamento_status = 'aprovado',
+          status = 'aguardando_recarga'
+      WHERE codigo = ? AND pagamento_status = 'pendente'
+    `).run(cobranca.pedido_codigo);
+
+    if (pagamento.changes !== 1 || pedido.changes !== 1) {
+      throw new Error("Não foi possível confirmar o pedido pago.");
+    }
+
+    db.exec("COMMIT");
+    return true;
+  } catch (erro) {
+    db.exec("ROLLBACK");
+    throw erro;
+  }
+}
+
+function listarAvisosPixRecargaPendentes() {
+  return db.prepare(`
+    SELECT c.external_reference, c.valor_centavos,
+           c.pedido_codigo, p.telegram_id, p.operadora,
+           p.valor_centavos AS valor_recarga, p.numero
+    FROM cobrancas_pix_recarga c
+    JOIN pedidos p ON p.codigo = c.pedido_codigo
+    WHERE c.status = 'aprovado' AND c.aviso_enviado = 0
+    ORDER BY c.id ASC
+  `).all();
+}
+
+function marcarAvisoPixRecargaEnviado(referencia) {
+  const r = db.prepare(`
+    UPDATE cobrancas_pix_recarga
+    SET aviso_enviado = 1
+    WHERE external_reference = ?
+      AND status = 'aprovado' AND aviso_enviado = 0
+  `).run(String(referencia));
+  return r.changes === 1;
+}
+
+module.exports.criarPedidoComPixRecarga = criarPedidoComPixRecarga;
+module.exports.buscarPixRecarga = buscarPixRecarga;
+module.exports.vincularPagamentoPixRecarga = vincularPagamentoPixRecarga;
+module.exports.salvarPixRecarga = salvarPixRecarga;
+module.exports.listarPixRecargaPendentes = listarPixRecargaPendentes;
+module.exports.marcarPixRecargaExpirado = marcarPixRecargaExpirado;
+module.exports.confirmarPagamentoPixRecarga = confirmarPagamentoPixRecarga;
+module.exports.listarAvisosPixRecargaPendentes = listarAvisosPixRecargaPendentes;
+module.exports.marcarAvisoPixRecargaEnviado = marcarAvisoPixRecargaEnviado;
