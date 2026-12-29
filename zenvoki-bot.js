@@ -277,14 +277,8 @@ bot.on("callback_query", async (query) => {
               `Valor a pagar: ${dinheiro(pix.valorCentavos / 100)}\n` +
               `Pedido: ${pix.pedidoCodigo}\n` +
               `Validade: ${validade}\n\n` +
-              "Escaneie o QR Code para pagar."
-          }
-        );
-
-        await bot.sendMessage(
-          chatId,
-          "📋 PIX COPIA E COLA\n\n" + pix.qrCode,
-          {
+              "📋 PIX COPIA E COLA:\n" +
+              pix.qrCode,
             reply_markup: {
               inline_keyboard: [[{
                 text: "📋 COPIAR PIX",
