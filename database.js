@@ -307,3 +307,93 @@ module.exports = {
   buscarCobrancaPixPendente,
   fecharBanco
 };
+
+// SISTEMA DE INDICAÇÕES TOP RECARGAS
+db.exec(`
+  CREATE TABLE IF NOT EXISTS indicacoes (
+    indicado_id TEXT PRIMARY KEY,
+    indicador_id TEXT NOT NULL,
+    bonus_centavos INTEGER NOT NULL DEFAULT 100,
+    bonus_pago INTEGER NOT NULL DEFAULT 0,
+    criado_em TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    bonus_pago_em TEXT,
+    FOREIGN KEY(indicado_id) REFERENCES usuarios(telegram_id),
+    FOREIGN KEY(indicador_id) REFERENCES usuarios(telegram_id),
+    CHECK(indicado_id != indicador_id)
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_indicacoes_indicador
+  ON indicacoes(indicador_id);
+`);
+
+function registrarIndicacao(indicadoId, indicadorId) {
+  indicadoId = String(indicadoId);
+  indicadorId = String(indicadorId);
+
+  if (indicadoId === indicadorId) return false;
+
+  if (!buscarUsuario.get(indicadoId) || !buscarUsuario.get(indicadorId)) {
+    return false;
+  }
+
+  const resultado = db.prepare(`
+    INSERT OR IGNORE INTO indicacoes
+      (indicado_id, indicador_id)
+    VALUES (?, ?)
+  `).run(indicadoId, indicadorId);
+
+  return resultado.changes === 1;
+}
+
+function consultarIndicacoes(indicadorId) {
+  return db.prepare(`
+    SELECT
+      COUNT(*) AS total,
+      COALESCE(SUM(CASE WHEN bonus_pago = 1 THEN 1 ELSE 0 END), 0) AS pagos,
+      COALESCE(SUM(CASE WHEN bonus_pago = 0 THEN 1 ELSE 0 END), 0) AS pendentes
+    FROM indicacoes
+    WHERE indicador_id = ?
+  `).get(String(indicadorId));
+}
+
+module.exports.registrarIndicacao = registrarIndicacao;
+module.exports.consultarIndicacoes = consultarIndicacoes;
+
+function registrarUsuarioComIndicacao(telegramId, nome, indicadorId) {
+  const id = String(telegramId);
+  const ref = indicadorId ? String(indicadorId) : "";
+
+  db.exec("BEGIN IMMEDIATE");
+
+  try {
+    const existente = buscarUsuario.get(id);
+
+    if (existente) {
+      cadastrarUsuario.run(id, String(nome || ""));
+      db.exec("COMMIT");
+      return { novo: false, indicacao: false };
+    }
+
+    cadastrarUsuario.run(id, String(nome || ""));
+
+    let indicacao = false;
+
+    if (ref && ref !== id && buscarUsuario.get(ref)) {
+      const resultado = db.prepare(`
+        INSERT OR IGNORE INTO indicacoes
+          (indicado_id, indicador_id)
+        VALUES (?, ?)
+      `).run(id, ref);
+
+      indicacao = resultado.changes === 1;
+    }
+
+    db.exec("COMMIT");
+    return { novo: true, indicacao };
+  } catch (erro) {
+    db.exec("ROLLBACK");
+    throw erro;
+  }
+}
+
+module.exports.registrarUsuarioComIndicacao = registrarUsuarioComIndicacao;

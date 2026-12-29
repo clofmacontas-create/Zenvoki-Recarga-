@@ -2,7 +2,7 @@
 require("dotenv").config({ quiet: true });
 
 const TelegramBot = require("node-telegram-bot-api");
-const { registrarUsuario, consultarSaldo } = require("./database");
+const { registrarUsuarioComIndicacao, consultarSaldo, consultarIndicacoes } = require("./database");
 const {
   criarPixDireto,
   verificarPagamentosPendentes
@@ -38,11 +38,21 @@ function dinheiro(valor) {
   });
 }
 
-bot.onText(/^\/start$/, async (msg) => {
+bot.onText(/^\/start(?:@[A-Za-z0-9_]+)?(?:\s+([A-Za-z0-9_-]+))?$/, async (msg, match) => {
   const chatId = msg.chat.id;
 
   try {
-    registrarUsuario(msg.from.id, msg.from.first_name);
+    const payload = match && match[1] ? match[1] : "";
+    const indicadorId = payload.startsWith("ref_") ? payload.slice(4) : "";
+    const cadastro = registrarUsuarioComIndicacao(
+      msg.from.id,
+      msg.from.first_name,
+      indicadorId
+    );
+
+    if (cadastro.indicacao) {
+      console.log("Nova indicação registrada:", msg.from.id);
+    }
     const saldoCentavos = consultarSaldo(msg.from.id);
     const saldoFormatado = dinheiro(saldoCentavos / 100);
 
@@ -310,7 +320,25 @@ bot.on("callback_query", async (query) => {
     }
 
     else if (acao === "indicar_amigos") {
-      await bot.sendMessage(chatId, "🤝 O programa de indicações será disponibilizado em breve.");
+      const link = `https://t.me/Toprecargas_robot?start=ref_${query.from.id}`;
+      const stats = consultarIndicacoes(query.from.id);
+
+      await bot.sendMessage(
+        chatId,
+        `🤝 PROGRAMA DE INDICAÇÕES
+
+Convide seus amigos para o TOP RECARGAS!
+
+🔗 Seu link exclusivo:
+${link}
+
+👥 Pessoas indicadas: ${stats.total}
+✅ Bônus liberados: ${stats.pagos}
+⏳ Bônus pendentes: ${stats.pendentes}
+
+💰 Recompensa: R$ 1,00 por amigo após a primeira recarga concluída e confirmada.`,
+        { disable_web_page_preview: true }
+      );
     }
 
     else if (acao === "meus_pedidos") {
