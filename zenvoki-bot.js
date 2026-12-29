@@ -2,7 +2,7 @@
 require("dotenv").config({ quiet: true });
 
 const TelegramBot = require("node-telegram-bot-api");
-const { registrarUsuarioComIndicacao, consultarSaldo, consultarIndicacoes } = require("./database");
+const { registrarUsuarioComIndicacao, consultarSaldo, consultarIndicacoes, listarPedidosUsuario } = require("./database");
 const {
   criarPixDireto,
   verificarPagamentosPendentes
@@ -342,7 +342,23 @@ ${link}
     }
 
     else if (acao === "meus_pedidos") {
-      await bot.sendMessage(chatId, "📋 Consulta de pedidos será integrada na próxima etapa.");
+      const pedidos = listarPedidosUsuario(query.from.id);
+
+      if (pedidos.length === 0) {
+        await bot.sendMessage(chatId, "📋 Você ainda não possui pedidos registrados.");
+      } else {
+        const lista = pedidos.map((p, i) =>
+          `${i + 1}. 📦 ${p.codigo}
+Operadora: ${p.operadora}
+Valor: ${dinheiro(p.valor_centavos / 100)}
+Número: ${p.numero}
+Status: ${p.status}
+Pagamento: ${p.pagamento_status}
+Data: ${p.criado_em}`
+        ).join("\n\n");
+
+        await bot.sendMessage(chatId, `📋 SEUS ÚLTIMOS PEDIDOS\n\n${lista}`);
+      }
     }
 
     else if (acao === "atendimento") {

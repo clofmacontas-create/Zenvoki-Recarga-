@@ -397,3 +397,17 @@ function registrarUsuarioComIndicacao(telegramId, nome, indicadorId) {
 }
 
 module.exports.registrarUsuarioComIndicacao = registrarUsuarioComIndicacao;
+
+
+function listarPedidosUsuario(telegramId) {
+  return db.prepare(`
+    SELECT codigo, operadora, valor_centavos, numero,
+           status, pagamento_status, criado_em
+    FROM pedidos
+    WHERE telegram_id = ?
+    ORDER BY id DESC
+    LIMIT 10
+  `).all(String(telegramId));
+}
+
+module.exports.listarPedidosUsuario = listarPedidosUsuario;
