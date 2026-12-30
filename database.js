@@ -86,6 +86,21 @@ for (const [nome, definicao] of [
   }
 }
 
+// Migração automática do bloqueio de clientes.
+const colunasUsuarios = new Set(
+  db.prepare("PRAGMA table_info(usuarios)").all().map(c => c.name)
+);
+
+for (const [nome, definicao] of [
+  ["bloqueado", "INTEGER NOT NULL DEFAULT 0"],
+  ["motivo_bloqueio", "TEXT"],
+  ["bloqueado_em", "TEXT"]
+]) {
+  if (!colunasUsuarios.has(nome)) {
+    db.exec(`ALTER TABLE usuarios ADD COLUMN ${nome} ${definicao}`);
+  }
+}
+
 const buscarUsuario = db.prepare(`
   SELECT telegram_id, nome, saldo_centavos
   FROM usuarios
@@ -102,6 +117,37 @@ const cadastrarUsuario = db.prepare(`
 function registrarUsuario(telegramId, nome) {
   cadastrarUsuario.run(String(telegramId), String(nome || ""));
   return buscarUsuario.get(String(telegramId));
+}
+
+function consultarBloqueioUsuario(telegramId) {
+  return db.prepare(`
+    SELECT telegram_id, nome, bloqueado, motivo_bloqueio, bloqueado_em
+    FROM usuarios WHERE telegram_id = ?
+  `).get(String(telegramId));
+}
+
+function bloquearUsuario(telegramId, motivo) {
+  const resultado = db.prepare(`
+    UPDATE usuarios
+    SET bloqueado = 1,
+        motivo_bloqueio = ?,
+        bloqueado_em = CURRENT_TIMESTAMP
+    WHERE telegram_id = ?
+  `).run(String(motivo || "Bloqueio administrativo"), String(telegramId));
+
+  return resultado.changes === 1;
+}
+
+function desbloquearUsuario(telegramId) {
+  const resultado = db.prepare(`
+    UPDATE usuarios
+    SET bloqueado = 0,
+        motivo_bloqueio = NULL,
+        bloqueado_em = NULL
+    WHERE telegram_id = ?
+  `).run(String(telegramId));
+
+  return resultado.changes === 1;
 }
 
 function consultarSaldo(telegramId) {
@@ -296,6 +342,9 @@ module.exports = {
   db,
   registrarUsuario,
   consultarSaldo,
+  consultarBloqueioUsuario,
+  bloquearUsuario,
+  desbloquearUsuario,
   criarCobrancaPix,
   vincularPagamentoPix,
   confirmarPagamentoPix,

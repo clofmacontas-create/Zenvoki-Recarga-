@@ -2,7 +2,13 @@
 require("dotenv").config({ quiet: true });
 
 const TelegramBot = require("node-telegram-bot-api");
-const { registrarUsuarioComIndicacao, consultarSaldo, consultarIndicacoes, listarPedidosUsuario } = require("./database");
+const {
+  registrarUsuarioComIndicacao,
+  consultarSaldo,
+  consultarIndicacoes,
+  listarPedidosUsuario,
+  consultarBloqueioUsuario
+} = require("./database");
 const {
   criarPixDireto,
   verificarPagamentosPendentes,
@@ -22,6 +28,26 @@ const bot = new TelegramBot(TOKEN, { polling: true });
 
 const aguardandoNumero = new Map();
 const aguardandoValorSaldo = new Map();
+
+async function verificarAcessoUsuario(telegramId, chatId) {
+  const usuario = consultarBloqueioUsuario(telegramId);
+
+  if (!usuario || usuario.bloqueado !== 1) return true;
+
+  aguardandoNumero.delete(String(chatId));
+  aguardandoValorSaldo.delete(String(chatId));
+
+  await bot.sendMessage(
+    chatId,
+    "⛔ SUA CONTA ESTÁ BLOQUEADA\n\n" +
+    "Não é possível realizar operações no TOP RECARGAS.\n" +
+    "Motivo: " + (usuario.motivo_bloqueio || "Não informado") +
+    "\n\nEntre em contato com o suporte: @Silvinoficial"
+  );
+
+  return false;
+}
+
 
 async function consultarAPI(rota) {
   const resposta = await fetch(`${SITE}${rota}`);
@@ -44,6 +70,9 @@ bot.onText(/^\/start(?:@[A-Za-z0-9_]+)?(?:\s+([A-Za-z0-9_-]+))?$/, async (msg, m
   const chatId = msg.chat.id;
 
   try {
+    if (String(msg.from.id) !== ADMIN_ID &&
+        !(await verificarAcessoUsuario(msg.from.id, chatId))) return;
+
     const payload = match && match[1] ? match[1] : "";
     const indicadorId = payload.startsWith("ref_") ? payload.slice(4) : "";
     const cadastro = registrarUsuarioComIndicacao(
@@ -133,6 +162,9 @@ bot.on("callback_query", async (query) => {
 
   try {
     await bot.answerCallbackQuery(query.id);
+
+    if (String(query.from.id) !== ADMIN_ID &&
+        !(await verificarAcessoUsuario(query.from.id, chatId))) return;
 
     if (acao === "fazer_recarga") {
       await bot.sendMessage(chatId, "🔄 Consultando operadoras e preços...");
@@ -472,6 +504,9 @@ bot.on("message", async (msg) => {
   if (!msg.text || msg.text.startsWith("/")) return;
 
   const chatId = String(msg.chat.id);
+  if (String(msg.from.id) !== ADMIN_ID &&
+      !(await verificarAcessoUsuario(msg.from.id, chatId))) return;
+
   const dados = aguardandoValorSaldo.get(chatId);
 
   if (!dados || dados.etapa !== "valor") return;
@@ -514,6 +549,9 @@ bot.on("message", async (msg) => {
   if (!msg.text || msg.text.startsWith("/")) return;
 
   const chatId = String(msg.chat.id);
+  if (String(msg.from.id) !== ADMIN_ID &&
+      !(await verificarAcessoUsuario(msg.from.id, chatId))) return;
+
   const pedido = aguardandoNumero.get(chatId);
 
   if (!pedido || pedido.etapa !== "numero") return;
