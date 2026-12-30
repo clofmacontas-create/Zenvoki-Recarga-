@@ -604,3 +604,5 @@ console.log("📱 Monitor PIX de recargas ativado (15 segundos).");
 
 const { iniciarPainel } = require("./admin-server");
 iniciarPainel(bot);
+
+require("./admin-bot");
